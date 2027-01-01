@@ -1640,6 +1640,50 @@ class TestPasses(unittest.TestCase):
             )
         )
 
+    def test_sym_to_tensor_pass_matches_eager(self) -> None:
+        class SymOps(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+                n = x.shape[0]
+                y = x.amax()
+                return (
+                    y + n,
+                    n - y,
+                    y * n,
+                    y / n,
+                    y // n,
+                    y + n / 7,
+                    y * (n / 7),
+                    y / (n / 7),
+                    x[:2] + n,
+                    x[:2] * (n / 7),
+                )
+
+        for dtype in (
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        ):
+            with self.subTest(dtype=dtype):
+                ep = export(
+                    SymOps(),
+                    (torch.ones(4, dtype=dtype),),
+                    dynamic_shapes={"x": {0: torch.export.Dim("n", min=2, max=400)}},
+                    strict=True,
+                )
+                et = to_edge(ep).to_executorch()
+                # 300 does not fit in uint8 and int8, where eager wraps it.
+                x = (torch.arange(300) % 51).to(dtype)
+                actual = _load_for_executorch_from_buffer(et.buffer).forward((x,))
+                for a, e in zip(actual, SymOps()(x)):
+                    self.assertEqual(a.dtype, e.dtype)
+                    self.assertTrue(torch.equal(a, e))
+
     def test_remove_assert_pass(self) -> None:
         class Foo(torch.nn.Module):
             def forward(self, x: torch.Tensor) -> torch.Tensor:

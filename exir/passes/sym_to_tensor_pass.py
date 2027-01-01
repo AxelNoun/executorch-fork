@@ -13,6 +13,9 @@ from executorch.exir.pass_base import ExportPass, map_args, NodeMetadata, ProxyV
 from torch import SymBool, SymFloat, SymInt
 from torch.utils._pytree import PyTree
 
+_SMALL_INT_DTYPES = (torch.uint8, torch.int8, torch.int16)
+_LOW_PRECISION_DTYPES = (torch.float16, torch.bfloat16)
+
 
 class SymToTensorPass(ExportPass):
     """
@@ -24,7 +27,25 @@ class SymToTensorPass(ExportPass):
     """
 
     # pyre-ignore
-    def call_operator(self, op, args, kwargs, meta: NodeMetadata):
+    def call_operator(self, op, args, kwargs, meta: NodeMetadata):  # noqa: C901
+        tensors = [
+            a.to_tensor()
+            for a in (*args, *kwargs.values())
+            if isinstance(a, ProxyValue) and a.is_tensor()
+        ]
+        has_float64_tensor = any(t.dtype == torch.float64 for t in tensors)
+        # Unlike a symbolic scalar, a zero-dim tensor has the same weight in type
+        # promotion as the other zero-dim tensors, so the exported dtype must be
+        # restored.
+        val = meta.data.get("val")
+        zero_dim_dtype = None
+        if isinstance(val, torch.Tensor) and all(t.dim() == 0 for t in tensors):
+            zero_dim_dtype = val.dtype
+        # Eager add and sub round the scalar to a low-precision dtype, mul and div do
+        # not.
+        round_scalar = op in (torch.ops.aten.add.Tensor, torch.ops.aten.sub.Tensor)
+        coerced = False
+
         # pyre-ignore
         def is_sym(value, arg) -> bool:
             if isinstance(value, ProxyValue) and not value.is_tensor():
@@ -42,23 +63,43 @@ class SymToTensorPass(ExportPass):
             if isinstance(symbol, SymInt):
                 return torch.int32
             elif isinstance(symbol, SymFloat):
-                return torch.float32
+                # A float32 scalar would lose precision next to a float64 tensor.
+                return torch.float64 if has_float64_tensor else torch.float32
             elif isinstance(symbol, SymBool):
                 return torch.bool
             else:
                 raise AssertionError(f"Unsupported data type: {type(symbol)}")
 
+        def cast(value: ProxyValue, dtype: torch.dtype) -> ProxyValue:
+            return self.call_operator(
+                torch.ops.aten._to_copy.default, (value,), {"dtype": dtype}, meta
+            )
+
         def try_coerce(value: PyTree, arg: torch.Argument) -> PyTree:
-            if is_sym(value, arg):
-                return self.call_operator(
-                    torch.ops.aten.scalar_tensor.default,
-                    (value,),
-                    {"dtype": corresponding_dtype(value.data)},
-                    meta,
-                )
-            else:
+            nonlocal coerced
+            if not is_sym(value, arg):
                 return value
+            coerced = True
+            dtype = corresponding_dtype(value.data)
+            tensor = self.call_operator(
+                torch.ops.aten.scalar_tensor.default,
+                (value,),
+                {"dtype": dtype},
+                meta,
+            )
+            # Cast instead of creating the tensor with this dtype, as scalar_tensor
+            # fails for a value that does not fit and eager wraps it.
+            if (dtype == torch.int32 and zero_dim_dtype in _SMALL_INT_DTYPES) or (
+                dtype == torch.float32
+                and zero_dim_dtype in _LOW_PRECISION_DTYPES
+                and round_scalar
+            ):
+                tensor = cast(tensor, zero_dim_dtype)
+            return tensor
 
         args, kwargs = map_args(op, try_coerce, args, kwargs)
 
-        return super().call_operator(op, args, kwargs, meta)
+        result = super().call_operator(op, args, kwargs, meta)
+        if coerced and zero_dim_dtype and result.data.dtype != zero_dim_dtype:
+            result = cast(result, zero_dim_dtype)
+        return result
